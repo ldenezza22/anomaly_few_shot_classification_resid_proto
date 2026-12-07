@@ -1,0 +1,433 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{iftex}
+\ifXeTeX
+  \usepackage{fontspec}
+  \setmainfont{texgyretermes}[Extension=.otf, UprightFont=*-regular,
+    BoldFont=*-bold, ItalicFont=*-italic, BoldItalicFont=*-bolditalic]
+\fi
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\graphicspath{{./}{results/final/figures/}}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage{tikz}
+\usepackage[hidelinks]{hyperref}
+\usetikzlibrary{positioning,arrows.meta}
+
+\begin{document}
+
+\title{Training-Free Few-Shot Defect-Type Classification with Frozen DINOv3 Residual Prototypes}
+
+\author{\IEEEauthorblockN{Logan DeNezza}
+\IEEEauthorblockA{
+\textit{denezza.4@wright.edu} \\
+\url{https://github.com/ldenezza22/anomaly_few_shot_classification_resid_proto}
+}}
+
+\maketitle
+
+\begin{abstract}
+Unsupervised anomaly detectors can find defects on industrial parts, but they cannot say what kind of defect each one is. Clustering defects by type without labels requires knowing how many types exist, and we find that this number is hard to estimate: on MVTec AD, the eigengap heuristic recovers it in only 31\% of runs, less often than simply guessing the median number of types of the other categories. We therefore study few-shot defect-type classification, in which a handful of prototypes are used to classify the remaining defective image queries. This method requires no unique training, and thus no need for extensively labeled data. A frozen DINOv3 vision transformer and a memory bank of defect-free patches locate each defect, the defect is described by the mean residual between its anomalous patches and their nearest defect-free patches, and the image is assigned to the defect type with the most cosine similar prototype. Across 14 MVTec AD categories, the method reaches 87\% accuracy with five labeled examples per type and 71\% with one, compared with 66\% and 41\% for a ResNet-50 model, which is a conventional standard industry baseline for anomaly classification. The residual descriptor improves accuracy over raw patch features by about 15 percentage points on average and is more accurate in every category, and a lightweight head trained on other categories brings no further gain. We conclude that an effective strategy for industry anomaly classification only requires a few labeled images and does not require defect GT masks.
+\end{abstract}
+
+\begin{IEEEkeywords}
+few-shot classification, defect classification, anomaly detection, industrial inspection, vision transformer, DINOv3, MVTec AD
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+Unsupervised anomaly detection on industrial images is largely saturated on MVTec AD. Methods that compare patches against a memory bank of defect-free patches, such as PatchCore~\cite{roth2022patchcore}, detect defective images in most categories of the MVTec AD dataset with near-perfect image-level AUROC. Detection alone, however, only indicates whether and where an image is anomalous, not what kind of defect it contains. Grouping defects by type without labels requires knowing which kinds of defect a line produces and how many there are.
+
+Anomaly clustering is a proposed solution to this issue that has been studied extensively~\cite{sohn2023anomaly,huang2025anomalyncd,ardelean2024blind,zhao2025protoanomalyncd,li2026maco,pape2025unsupervised}. However, previous methods assume the number of defect types is known, train a model per dataset, or require labeled anomalies. The pipeline from Pape et al.~\cite{pape2025unsupervised} reports only qualitative results. We independently find that the number of defect types is difficult to recover from anomalous images. Applying the eigengap heuristic to defect descriptors from DINOv3~\cite{simeoni2025dinov3} recovers the correct number of defect types in only 31\% of runs, less often than simply guessing the median number of defect types of the other categories in the dataset (43\%).
+
+In practice, a manufacturer usually knows which defect types occur on its line and can supply an example of each. However, providing large, labeled datasets can prove costly and time-consuming, and training a unique model requires either an in-house ML team or contracted work. We instead propose few-shot defect-type classification: given a few labeled images per defect type, every remaining defective image is assigned to one of the known defect types. Separating defective from defect-free images remains the job of the anomaly detector, which uses the same features. This methodology requires neither training nor an extensively labeled dataset, and it builds on the DINOv3 family of self-supervised vision transformers~\cite{simeoni2025dinov3}. Each defective image is described by the residual between its anomalous patches and their nearest defect-free patches from a frozen DINOv3 model. Each defect type is represented by a prototype, the mean descriptor of its labeled examples. A new image is assigned to the type whose prototype has the highest cosine similarity to its descriptor.
+
+Our contributions are as follows:
+\begin{itemize}
+\item We propose a training-free few-shot defect-type classifier that describes each defect by the residual between its anomalous patches and their nearest defect-free patches in frozen DINOv3 features, and assigns it to the nearest prototype of the known defect types.
+\item We evaluate our pipeline on 14 MVTec AD categories, and compare it to industry standard methods of anomaly detection.
+\item We provide ablation studies showing that the residual descriptor increases accuracy over raw patch features, and that a similarity learned on other categories brings no gain.
+\end{itemize}
+
+
+\section{Related Work}
+
+\subsection{Anomaly Detection with Pretrained Features}
+
+Most current unsupervised anomaly detectors for industrial images rely on features from networks pretrained on large natural-image datasets. PatchCore~\cite{roth2022patchcore} stores patch features of defect-free training images in a memory bank and scores each test patch by its distance to the nearest stored patch. Self-supervised vision transformers such as DINOv2~\cite{oquab2023dinov2} and DINOv3~\cite{simeoni2025dinov3} provide dense patch features that transfer well to this task without fine-tuning. DINOv3 adds Gram anchoring during training to keep its patch-level features consistent, which should make it well suited to small, local defects. We use a PatchCore-style memory bank with frozen DINOv3 features, both to locate defects and to describe each defect relative to its nearest defect-free patches.
+
+\subsection{Anomaly Clustering and Defect-Type Discovery}
+
+Several recent works go beyond simple detection and attempt to group anomalies by type. Sohn et al.~\cite{sohn2023anomaly} introduced anomaly clustering, representing each image as a weighted average of its pretrained patch embeddings where the weights emphasize defective regions. Ardelean and Weyrich~\cite{ardelean2024blind} cluster anomalies in an unsupervised setting, first training a model to localize anomalies and then training a contrastive model to separate anomalies by type. AnomalyNCD~\cite{huang2025anomalyncd} and ProtoAnomalyNCD~\cite{zhao2025protoanomalyncd} frame the problem as novel class discovery, using anomaly maps to focus a learned representation on defective regions. Similarly, Li et al.~\cite{li2026maco} classify anomalies with a vision transformer that is guided by anomaly maps and handle an unknown number of anomaly types by transferring a separability cue from the labeled classes. Pape et al.~\cite{pape2025unsupervised} propose a training-free pipeline that reduces DINOv2 features of masked defect regions with UMAP and clusters them with a Gaussian mixture model, choosing the number of clusters by BIC. Each of these approaches, except for the Pape et al. approach, requires training a model with a traditional pre-trained network, training a unique architecture, and/or requires pre-labeled data with ground truth defect masks.
+
+\subsection{Few-Shot Classification}
+
+Few-shot classification assigns queries to classes using only a handful of labeled examples per class. Prototypical networks~\cite{snell2017prototypical} represent each class by the mean embedding of its examples and assign a query to the nearest class mean, which is the underlying idea to our classifier. Later work found that a strong pretrained embedding combined with a simple nearest-mean or linear classifier is a strong baseline, often matching more elaborate meta-learning methods~\cite{chen2019closer,tian2020rethinking,wang2019simpleshot}. These findings motivate our approach; if a strong frozen embedding is available, a nearest-prototype rule may be enough to sort defects by type, without training a model for each product line. This finding would break the mold of the long-standing data labeling standard, requiring data science and machine learning teams to spend unnecessary time either manually segmenting images or training segmentation networks on in house data for autonomous data annotation.
+
+
+\section{Methodology}
+
+\subsection{Problem Formulation}\label{sec:problem}
+
+Consider one product category with $T$ known defect types. For each type $t \in \{1, \dots, T\}$, a set $S_t$ of $K$ labeled defective images is available, together with a set $\mathcal{N}$ of defect-free training images. Given a new image $x$ that the anomaly detector has flagged as defective, the goal is to predict its defect type $\hat{y} \in \{1, \dots, T\}$ with a classifier
+\begin{equation}
+\hat{y} = h\left(x;\, \mathcal{N}, S_1, \dots, S_T\right)
+\end{equation}
+that has no trained parameters. This way the labeled sets can be changed or extended at any time without retraining. In our experiments $K$ ranges from 1 to 5.
+
+\subsection{Model Architecture}\label{sec:architecture}
+
+Our classifier $h$ has three steps, shown in Fig.~\ref{fig:pipeline}. A frozen DINOv3 model and a memory bank of defect-free patches locate the defect in each image (Section~\ref{sec:locate}). The defect is summarized as a single residual descriptor (Section~\ref{sec:descriptor}). The image is then assigned to the known type whose labeled examples it most resembles. (Section~\ref{sec:assign}).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+    node distance=3.5mm and 5mm,
+    box/.style={draw, rounded corners=2pt, align=center, font=\footnotesize,
+                minimum width=36mm, minimum height=7mm, inner sep=2pt},
+    side/.style={box, minimum width=24mm, fill=gray!12},
+    >={Stealth[length=2mm]}]
+\node[box] (img) {Defective image $x$\\(native resolution)};
+\node[box, below=of img] (dino) {Frozen DINOv3 ViT-B/16\\patch features $f_p$};
+\node[box, below=of dino] (nn) {Nearest defect-free patch $m_p$,\\anomalous patches $A$};
+\node[box, below=of nn] (res) {Residual descriptor $r$\\(mean of $f_p - m_p$ over $A$)};
+\node[box, below=of res] (cls) {Cosine similarity to\\prototypes $c_1, \dots, c_T$};
+\node[box, below=of cls] (out) {Predicted defect type $\hat{y}$};
+\node[side, right=of nn] (bank) {Memory bank $\mathcal{M}$\\from defect-free\\images $\mathcal{N}$};
+\node[side, right=of cls] (proto) {$K$ labeled\\images per type\\$S_1, \dots, S_T$};
+\draw[->] (img) -- (dino);
+\draw[->] (dino) -- (nn);
+\draw[->] (nn) -- (res);
+\draw[->] (res) -- (cls);
+\draw[->] (cls) -- (out);
+\draw[->] (bank) -- (nn);
+\draw[->] (proto) -- (cls);
+\end{tikzpicture}
+\caption{Overview of the proposed classifier.}
+\label{fig:pipeline}
+\end{figure}
+
+\subsubsection{Locating the Defect}\label{sec:locate}
+
+We use the DINOv3 ViT-B/16 model~\cite{simeoni2025dinov3} without fine-tuning. Each image is processed at its native resolution, rounded up to a multiple of the 16-pixel patch size since small defects like cuts and prints are lost when images are downscaled. We keep the final-layer patch tokens, discard the class and register tokens, and L2-normalize each patch feature $f_p$.
+
+Following PatchCore~\cite{roth2022patchcore}, the patch features of the defect-free training images form a memory bank $\mathcal{M}$. The anomaly score $s(p)$ of a patch is its cosine distance to the nearest patch in the bank, and $m_p$ denotes that nearest patch:
+\begin{equation}
+\begin{aligned}
+s(p) &= 1 - \max_{m \in \mathcal{M}} \langle f_p, m \rangle, \\
+m_p  &= \operatorname*{arg\,max}_{m \in \mathcal{M}} \langle f_p, m \rangle .
+\end{aligned}
+\end{equation}
+The threshold $\tau$ is the 99.9th percentile of patch scores on a held-out 10\% of the defect-free training images that are excluded from the memory bank. The anomalous patches of image $i$ are $A_i = \{p : s(p) > \tau\}$. If fewer than three patches pass the threshold, $A_i$ is the three highest-scoring patches instead.
+
+\subsubsection{Residual Defect Descriptor}\label{sec:descriptor}
+
+Each defective image is described by the mean residual between its anomalous patches and their nearest normalized defect-free patches:
+\begin{equation}
+u_i = \frac{1}{|A_i|} \sum_{p \in A_i} \left( f_p - m_p \right), \qquad
+r_i = \frac{u_i}{\lVert u_i \rVert} .
+\end{equation}
+Subtracting the nearest normal patch approximately removes the appearance the region would have if it were intact. The descriptor $r_i$ therefore captures how the part deviates from normal rather than what the part looks like, so images with the same kind of defect are expected to have similar descriptors even when the defects appear on different parts of the object.
+
+\subsubsection{Assigning the Defect Type}\label{sec:assign}
+
+Following prototypical networks~\cite{snell2017prototypical} and nearest-mean few-shot classification~\cite{wang2019simpleshot}, each type $t$ is represented by a prototype $c_t$, the L2-normalized mean descriptor of its labeled examples $S_t$:
+\begin{equation}
+v_t = \frac{1}{K} \sum_{i \in S_t} r_i, \qquad
+c_t = \frac{v_t}{\lVert v_t \rVert} .
+\end{equation}
+A new defective image with descriptor $r$ is assigned to the type whose prototype has the highest cosine similarity to it:
+\begin{equation}
+\hat{y} = \operatorname*{arg\,max}_{t} \; \langle r, c_t \rangle .
+\end{equation}
+
+\subsection{Training Procedure}\label{sec:training}
+
+\paragraph{Proposed method.} The DINOv3 model is not further trained. The only quantities computed from data are the memory bank, which stores the patch features of 90\% of the defect-free training images; the anomaly threshold, the 99.9th percentile of the nearest-neighbor scores of the held-out 10\%; and the prototypes, which are means of the labeled descriptors. All three come from a single forward pass over the images, with no optimizer, loss function or data augmentation. Adding a new defect type, or more labeled examples of an existing one, changes only the prototypes and takes a single averaging step.
+
+\paragraph{Trained comparisons.} To test whether training helps, we compare two trained variants. (i) A \emph{prototype head}: a residual MLP $x \mapsto (x + g(x)) / \lVert x + g(x) \rVert_2$ (one hidden layer of 1024 units, GELU, dropout 0.1, last layer initialized at zero so training starts from the plain prototypes), trained episodically as a prototypical network with cross-entropy over temperature-scaled cosine similarities. During training,  it leaves one category out, which becomes the test category. Each episode samples one training category: $K \in \{1,2,3,5\}$ shots and 5 queries per type (AdamW, learning rate $10^{-3}$, weight decay $10^{-4}$). The number of episodes (at most 3000) is chosen on three held-out training categories, and  a variant with a fixed 3000 episodes is also reported. (ii) An ImageNet ResNet-50 fine-tuned on the $K$ shots of each draw at $448\times448$ px for 100 steps (batch 16, AdamW, learning rate $10^{-4}$ for the backbone and $10^{-3}$ for the linear classifier). BatchNorm statistics were frozen, as our hardware constraints to batch size could negatively impact these derived parameters.  Mild augmentation was performed: crops of 85--100\% of the side, $\pm10^\circ$ rotation and $\pm10\%$ brightness and contrast, without flips. Because it is computationally expensive, it is run on the first 5 of the 100 draws only.
+
+\section{Experimental Setup}
+
+\subsection{Dataset}
+
+We evaluate on MVTec AD~\cite{bergmann2019mvtec}, which contains 5354 high-resolution images of 15 object and texture categories. It containes 3629 defect-free training images and 1725 test images, of which the defective ones are labeled with their defect type and a pixel-level mask. We use the 14 categories that have more than one defect type (this excludes toothbrush, which has a single type). We also exclude the ``combined'' type found in some categories, because each of its images contains several defect types at once. This leaves 68 defect types and 1173 defective images, summarized in Table~\ref{tab:datasets}. The masks are used only to verify defect localization.
+
+In each category, a random 10\% of the defect-free training images is held out to calibrate the anomaly threshold and the rest form the memory bank. The few-shot experiments use one such split (seed 0). The estimation of the number of defect types (Section~\ref{sec:kest}) is repeated on three splits (seeds 0, 1 and 2). For each number of labeled examples per type $K \in \{1, 2, 3, 5\}$, we draw 100 random labeled sets of $K$ images per type, and the remaining defective images of the category are the queries. Every method is evaluated on the same draws.
+
+\begin{table}[htbp]
+\caption{Categories Used from MVTec AD}
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{|l|c|c|c|c|c|}
+\hline
+\textbf{Category} & \textbf{Types} & \textbf{Defect} & \textbf{Defect-free} & \textbf{Input} & \textbf{Image} \\
+ & & \textbf{images} & \textbf{train} & \textbf{(px)} & \textbf{AUROC} \\
+\hline
+bottle     & 3 & 63  & 209 & 912  & 1.000 \\
+cable      & 7 & 81  & 224 & 1024 & 0.983 \\
+capsule    & 5 & 109 & 219 & 1008 & 0.993 \\
+carpet     & 5 & 89  & 280 & 1024 & 0.999 \\
+grid       & 5 & 57  & 264 & 1024 & 1.000 \\
+hazelnut   & 4 & 70  & 391 & 1024 & 1.000 \\
+leather    & 5 & 92  & 245 & 1024 & 1.000 \\
+metal nut  & 4 & 93  & 220 & 704  & 1.000 \\
+pill       & 6 & 124 & 267 & 800  & 0.991 \\
+screw      & 5 & 119 & 320 & 1024 & 0.898 \\
+tile       & 5 & 84  & 230 & 848  & 1.000 \\
+transistor & 4 & 40  & 213 & 1024 & 0.994 \\
+wood       & 4 & 49  & 247 & 1024 & 0.975 \\
+zipper     & 6 & 103 & 240 & 1024 & 0.972 \\
+\hline
+\textbf{Total / mean} & 68 & 1173 & 3569 & & 0.986 \\
+\hline
+\end{tabular}
+\label{tab:datasets}
+\end{center}
+\end{table}
+
+\subsection{Estimating the Number of Defect Types}\label{sec:kest}
+
+To test whether defects could instead be grouped without any labels, we estimate the number of defect types $T$ of each category from its unlabeled residual descriptors. We build a 10-nearest-neighbor graph on the cosine similarities of the descriptors (negative similarities set to zero), take the eigenvalues of its symmetric normalized Laplacian, and choose the $k \le 10$ at the largest gap between consecutive eigenvalues, otherwise known as the eigengap heuristic. The images are then grouped by spectral clustering with that $k$. We compare it with a baseline that ignores the images, guessing the median $T$ of the other 13 categories, followed by k-means with the true $T$ given. Each of the 14 categories is evaluated on the three splits, yielding 42 runs. We report how often the estimate is exact and within one of the true $T$, along with the ARI of the resulting grouping over all defective images of the category. Because the eigengap estimate is paired with spectral clustering and both baselines with k-means, its ARI reflects both the estimate and the clustering algorithm.
+
+\subsection{Evaluation Metrics}
+
+We report the accuracy of the predicted defect types on the query images, which is the quantity an inspection engineer cares about. Because some categories have unequal numbers of images per type (for example, 9 to 26 in pill), we also report macro-averaged F1. To compare with clustering, we report the adjusted Rand index (ARI) between predicted and true types. Image-level AUROC, computed from the highest patch score of each test image, verifies that defects are detected. All metrics are averaged over draws and then over categories. The 95\% confidence intervals come from 2000 resamples of categories, since draws within a category are not independent.
+
+\subsection{Implementation Details}
+
+\textit{Proposed method.} We use the DINOv3 ViT-B/16 checkpoint pretrained on LVD-1689M, run in bfloat16 autocast. The nearest-neighbor search over the memory bank is computed in chunks so that the similarity matrix stays under 1 GB, which allows native resolution on our single NVIDIA GeForce RTX 4070 Ti with 12 GB of memory. Classifying a query by prototype takes a single matrix of dot products on the CPU.
+
+\textit{Baselines.} We compare against two ways of adding training. The first is a lightweight head to test whether a learned similarity improves on the prototypes. We train a residual MLP $g(x) = x + \mathrm{MLP}(x)$, followed by L2-normalization, on the frozen descriptors as a prototypical network~\cite{snell2017prototypical}. Training episodes are drawn from the other 13 categories, so nothing from the test category is seen, and each episode uses one category, $K \in \{1,2,3,5\}$ examples and up to five queries per type. The MLP has one hidden layer of 1024 units with GELU activation and dropout 0.1. The cosine similarities are multiplies by a learnable scale (an inverse temperature) initialized to 10. The scale is presented by its logarithm, preventing a negative. It is trained with AdamW (learning rate $10^{-3}$, weight decay $10^{-4}$). The number of episodes, up to 3000, is chosen by holding out three of the 13 training categories, training on the other ten, and evaluating the held-out three (10 draws each with $K = 1$ and $K = 3$) before training and every 100 episodes. Then, the head is retrained on all 13 for the chosen number of episodes (this may be 0). A second head is trained for a fixed 3000 episodes without early stopping.
+
+The second baseline is a conventional ImageNet-pretrained ResNet-50~\cite{he2016resnet}. A new linear classifier is trained end to end on the $K$ labeled images of the test category. It is trained at 448 pixels for 100 steps on batches of 16 sampled with replacement from the labeled images, with independant augmentation, with AdamW (learning rate $10^{-4}$ for the backbone and $10^{-3}$ for the classifier, weight decay $10^{-4}$), with batch-normalization statistics frozen at their ImageNet values. Augmentation uses random crops of 85--100\% of the image, rotations of up to $\pm 10^\circ$, and $\pm 10\%$ brightness and contrast. Flips are not used, because metal nut has a ``flip'' defect type. Because it is trained once per draw, the ResNet-50 is evaluated on the first 5 of the 100 draws.
+
+All hyperparameters were fixed in advance and not tuned on the test categories. The code uses PyTorch, Hugging Face Transformers, and scikit-learn.
+
+\section{Results}
+
+\subsection{Main Results}
+
+Table~\ref{tab:results} and Fig.~\ref{fig:fewshot} compare the methods. Training-free prototypes on residual descriptors reach 71\% accuracy with a single labeled example per type and 87\% with five. The fine-tuned ResNet-50 reaches 41\% and 66\%. Paired on the five draws used for the ResNet-50, on which the prototypes reach 88\% with five examples, the ResNet-50 is 31 percentage points behind with one example (95\% interval 24 to 37) and 22 points behind with five (11 to 34), and it is better than the prototypes in only 3 of the 14 categories at five examples. Macro F1 follows accuracy closely, meaning the gains are not concentrated in the larger types.
+
+For the lightweight head, early stopping selected zero training episodes for 13 of the 14 held-out categories, leaving the head identical to the prototypes; only for transistor did it train, losing 5 points at $K = 1$ (76\% to 71\%) and changing almost nothing at $K = 5$. For this reason, the early-stopping training experiment is removed from Fig.~\ref{fig:fewshot} to avoid graphical overlapping with the prototypes experiment. Without early stopping, the head trained for 3000 episodes on other categories loses about 20 points on macro-f1 and overall accuracy, and has the weakest ARI score.
+
+\begin{table}[htbp]
+\caption{Few-Shot Defect-Type Classification, Mean over 14 Categories}
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{|l|c|c|c|c|c|c|}
+\hline
+ & \multicolumn{4}{c|}{\textbf{Accuracy (\%)}} & \multicolumn{2}{c|}{\textbf{$K = 5$}} \\
+\cline{2-7}
+\textbf{Method} & \textbf{$K{=}1$} & \textbf{$K{=}2$} & \textbf{$K{=}3$} & \textbf{$K{=}5$} & \textbf{F1} & \textbf{ARI} \\
+\hline
+Prototypes (ours)         & \textbf{71} & \textbf{80} & \textbf{83} & \textbf{87} & \textbf{0.87} & \textbf{0.70} \\
+Head, early-stopped       & 70 & 79 & \textbf{83} & \textbf{87} & \textbf{0.87} & \textbf{0.70} \\
+Head, 3000 episodes       & 52 & 59 & 63 & 67 & 0.66 & 0.38 \\
+ResNet-50, fine-tuned$^{\mathrm{a}}$ & 41 & 51 & 59 & 66 & 0.66 & 0.42 \\
+\hline
+\end{tabular}\\[2pt]
+\parbox{0.9\columnwidth}{\scriptsize $^{\mathrm{a}}$5 draws per category and $K$; all other methods use 100. On these 5 draws the prototypes reach 88\% at $K = 5$.}
+\label{tab:results}
+\end{center}
+\end{table}
+
+\begin{figure*}[htbp]
+\centerline{\includegraphics[width=0.9\textwidth]{few_shot.png}}
+\caption{Accuracy (left) and ARI (right) as a function of the number of labeled examples per defect type, averaged over 14 MVTec AD categories, with 95\% bootstrap intervals. The dashed lines in the right panel show unsupervised clustering of the same descriptors, either with the true number of types given or with the number estimated by the eigengap heuristic.}
+\label{fig:fewshot}
+\end{figure*}
+
+Table~\ref{tab:percategory} breaks the results down by category. The prototypes are most accurate on tile, metal nut and hazelnut (93--96\% with five examples) and least accurate on bottle (77\%). The ResNet-50 is within about 4 points of the prototypes, or ahead of them, only on four of the five textures (carpet, leather, tile and wood) and on zipper. It fails on objects with small defects: on screw it reaches 27\% against 87\% for the prototypes, on pill it reaches 37\% against 84\%, on grid it reaches 30\% against 85\%, and on capsule it reaches 40\% against 81\%. This is likely because we trained on a one-size-fits-all structure, using the same augmentation for categories with small defects as large defects. This, however, further asserts the strength of the prototype method, which does not require foresight on anomaly size, positioning, or type.
+
+\begin{table}[htbp]
+\caption{Accuracy (\%) per Category}
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{|l|c|c|c|c|}
+\hline
+ & \multicolumn{2}{c|}{\textbf{Prototypes (ours)}} & \textbf{Raw desc.} & \textbf{ResNet-50} \\
+\textbf{Category} & \textbf{$K = 1$} & \textbf{$K = 5$} & \textbf{$K = 5$} & \textbf{$K = 5$} \\
+\hline
+bottle     & 55 & \textbf{77} & 72 & 69 \\
+cable      & 82 & \textbf{90} & 88 & 70 \\
+capsule    & 65 & \textbf{81} & 65 & 40 \\
+carpet     & 60 & 80 & 46 & \textbf{82} \\
+grid       & 63 & \textbf{85} & 65 & 30 \\
+hazelnut   & 82 & \textbf{93} & 90 & 75 \\
+leather    & 67 & 86 & 72 & \textbf{88} \\
+metal nut  & 83 & \textbf{95} & 81 & 68 \\
+pill       & 64 & \textbf{84} & 63 & 37 \\
+screw      & 67 & \textbf{87} & 75 & 27 \\
+tile       & 88 & \textbf{96} & 94 & 95 \\
+transistor & 76 & \textbf{90} & 83 & 72 \\
+wood       & 70 & 86 & 77 & \textbf{91} \\
+zipper     & 68 & \textbf{86} & 52 & 82 \\
+\hline
+\textbf{Mean} & 71 & \textbf{87} & 73 & 66 \\
+\hline
+\end{tabular}
+\label{tab:percategory}
+\end{center}
+\end{table}
+
+\subsection{Ablation Study}
+
+The residual descriptor is the main design choice of our method. To isolate its effect, we replace it with a raw descriptor, the normalized mean of the anomalous patch features themselves without subtracting their nearest defect-free patches, and keep everything else identical. Table~\ref{tab:ablation} shows that the residual improves mean accuracy by 14 to 16 percentage points at every $K$, and it is more accurate in all 14 categories at every $K$. For example, at five examples, the gain ranges from 2 points (cable, tile) to 34 points (carpet, zipper). The largest gains, on carpet (80\% against 46\%) and zipper (86\% against 52\%), are where the raw features are dominated by the repetitive texture surrounding the defect. With raw descriptors, the mean accuracy at five examples is 7 points above that of the ResNet-50 (73\% against 66\%), instead of 21.
+
+The baselines in Table~\ref{tab:results} act as a second ablation of training. Learning a similarity on other categories makes the result worse. Early stopping avoids this only by not training at all in 13 of 14 categories, which by technicality means it stumbled upon the appropriate experiment.
+
+\begin{table}[htbp]
+\caption{Ablation of the Descriptor: Accuracy (\%)}
+\begin{center}
+\footnotesize
+\begin{tabular}{|l|c|c|c|c|}
+\hline
+\textbf{Descriptor} & \textbf{$K = 1$} & \textbf{$K = 2$} & \textbf{$K = 3$} & \textbf{$K = 5$} \\
+\hline
+Raw patch features      & 55 & 64 & 68 & 73 \\
+Residual (ours)         & \textbf{71} & \textbf{80} & \textbf{83} & \textbf{87} \\
+\hline
+Difference              & $+15$ & $+16$ & $+15$ & $+14$ \\
+95\% interval           & [11, 19] & [11, 20] & [10, 20] & [9, 19] \\
+\hline
+\end{tabular}\\[2pt]
+{\scriptsize Differences are paired by draw and computed before rounding.}
+\label{tab:ablation}
+\end{center}
+\end{table}
+
+\subsection{Grouping Without Labels}\label{sec:kresults}
+
+Table~\ref{tab:kest} shows that the number of defect types is hard to recover from the descriptors alone. The eigengap heuristic is exact in 13 of the 42 runs (31\%) and underestimates the number of types in 24 of them. Guessing the median number of types of the other categories, without looking at the images, is exact more often (43\%) and gives a better grouping.
+
+\begin{table}[htbp]
+\caption{Estimating the Number of Defect Types Without Labels (42 Runs)}
+\begin{center}
+\footnotesize
+\begin{tabular}{|l|c|c|c|}
+\hline
+\textbf{How $k$ is chosen} & \textbf{Exact} & \textbf{Within $\pm 1$} & \textbf{ARI} \\
+\hline
+Eigengap, spectral clustering         & 31\% & 67\% & 0.57 \\
+Median $T$ of other categories, k-means & 43\% & 86\% & 0.64 \\
+True $T$ given, k-means               & 100\% & 100\% & 0.68 \\
+\hline
+\end{tabular}
+\label{tab:kest}
+\end{center}
+\end{table}
+
+The ARI of unlabeled grouping is not far below that of the few-shot classifier (Fig.~\ref{fig:fewshot}, right). With the eigengap estimate, clustering reaches an ARI of 0.57, above the prototypes with one example per type (0.47) and close to two examples (0.59). Given the true number of types, k-means reaches 0.68, which is close to five examples (0.70). The comparison is not exact, since clustering is scored on all defective images over three splits and the few-shot methods on the remaining query images of one split. Clustering, however, returns unnamed groups and needs the number of types, which the eigengap estimate gets wrong in most runs.
+
+\subsection{Qualitative Analysis}
+
+Fig.~\ref{fig:qualitative} shows the patches that pass the anomaly threshold for one defective image per category as a heatmap with the true defect outline in green. The selected patches cover the defect in each example, from large regions such as the liquid on wood and the gray stroke on tile to defects only a few patches wide, such as the capsule poke and the screw scratch. On objects the threshold isolates the defect, so the residual descriptor ignores the rest of the part. On carpet, grid, leather and tile it is far less selective. In the median defective image, 18\% (carpet) to 92\% (tile) of the patches pass it, even though the defect covers at most 8\% of the image. The residual still works there because subtracting the nearest defect-free patch cancels the repetitive texture. This notion is consistent with the large ablation gain on carpet.
+
+The remaining errors are mostly between defect types that look alike. With five examples per type, the most frequent confusion in several categories is between two such types: crack and poke in capsule, cut and hole in carpet, cut and poke in leather, small and large breakage in bottle, and the top and side of the thread in screw. These pairs are all damage of a similar kind, and some differ mainly in size (bottle) or position (screw), which a single mean residual summarizes poorly. Since defect descriptors are largely size and location invariant due to our methodology for extraction, many defect types that differ by such will be confused as an outcome.
+
+\begin{figure*}[htbp]
+\centerline{\includegraphics[width=0.9\textwidth]{anomaly_maps.png}}
+\caption{Patches above the anomaly threshold (heat map) and the true defect outline (green) for one defective image of each MVTec AD category. Toothbrush is shown for completeness but is not used for classification, because it has a single defect type.}
+\label{fig:qualitative}
+\end{figure*}
+
+\section{Discussion}
+
+The results support a practical workflow for defect classification. Once an anomaly detector flags a defect, labeling three to five examples of each known defect type is enough to sort new defects with 83--87\% accuracy without training a model and without an ML team. A new defect type can be added by labeling a few examples of it, or by performing the eigengap heuristic within an already known defect type. An estimated k of >2 within a group of descriptors prescribed to an anomaly type may further well define defect types. This is a more realistic pipeline than either a large labeled dataset or fully unsupervised clustering, which in our experiments could not reliably determine how many defect types a category contains.
+
+Two factors explain the advantage over the fine-tuned ResNet-50. First, our method describes how each patch deviates from its nearest defect-free patch, which removes the intact part on objects and the repetitive pattern on textures, while the ResNet-50 must learn from a few images which part of the image matters. An argument can be made that more diverse training data could shore up this weakness, but this again brings into question if it is significantly more effective than a pre-existing collection of anomalous images grouped by type. Second, the frozen DINOv3 features are used at native resolution. The split follows texture against object more than defect size. The ResNet-50 is competitive on carpet, leather, tile, wood and zipper, but fails on the grid texture and on screw, pill and capsule. Defects are small in both groups (median 0.3--0.9\% of the image on screw, pill and capsule, but also 0.5\% on leather and 0.6\% on grid), so defect size alone does not explain the gap. The residual descriptor adds a further 14 to 16 points on average over raw features by removing the appearance of the intact part or texture, showing our contribution improves upon the existing literature.
+
+\textit{Limitations.} Several assumptions limit the conclusions:
+\begin{itemize}
+\item Every query is assumed to be defective and to belong to one of the known types. The method does not yet recognize defect-free images or new defect types. This should be addressed by gating $A_i$ such that we don't consider highest scoring patches if they don't pass the threshold, thus assigning them as defect-free examples.
+\item The pipeline does not handle images with several defects, which is why the ``combined'' type was excluded. This can be addressed by splitting the patches, $A_i$, such that each patch has its own residual descriptor that is not the mean of all residuals, but rather a list of singular normalized residual descriptors.
+\item The few-shot results use a single random split of the defect-free images into memory bank and calibration set (the estimate of the number of types uses three). Other splits would change the descriptors slightly. Since we only tested up to 5 examples per defect type and saw improving results, we expect the performance to continue increasing with diminishing gains. Further research could quantify how many examples before seeing statistically insignificant gains in performance, which could set a benchmark for non-training approaches to defect classification.
+\item The anomaly threshold, calibrated on held-out defect-free training images, over-fires on texture test images (18--92\% of patches in the median carpet, grid, leather and tile image), so there the descriptor summarizes most of the image rather than the defect. Given a company would rather prioritize recall over precision, this may not be weighted highly.
+\item The ResNet-50 was evaluated on 5 draws rather than 100, giving wider confidence intervals. It was also trained and evaluated at 448 pixels rather than native resolution. A higher resolution might narrow the gap, at a much larger training cost. Further research may find a break-even between the training set size for a traditional approach and our approach, but this ignores the resource demanded by such.
+\item All experiments use MVTec AD, whose defect types are distinct by design. On a production line, the boundaries between types can be subjective (for example, small and large scratches), and the method should be tested on other datasets.
+\item Only one backbone was evaluated, so the results do not show how much of the accuracy comes from DINOv3 specifically. A follow-up comparing models, whether in the DINO line or else, could be beneficial.
+\end{itemize}
+
+\section{Conclusion}
+
+This paper showed that defect types in industrial images can be classified from a few labeled examples without training a network from scratch or requiring extensively labeled data with defect maps. A frozen DINOv3 model and a memory bank of defect-free patches locate each defect, a residual descriptor summarizes how the defective region deviates from normal, and a nearest-prototype rule assigns the defect type. On 14 MVTec AD categories, this reaches 87\% accuracy with five examples per defect type, outperforms a fine-tuned ResNet-50 by 22 percentage points on average. This result is not improved by a learned similarity. The residual descriptor method accounts for about 15 points of the mean accuracy. We also found that the number of defect types could not be estimated reliably without labels (31\% exact with the eigengap heuristic), which motivates using a few labels in practice. Future work will extend the method to recognize defect-free images and previously unseen defect types, handle images with several defects, and evaluate it on further industrial datasets and backbones.
+
+
+\begin{thebibliography}{00}
+
+\bibitem{roth2022patchcore}
+K.~Roth, L.~Pemula, J.~Zepeda, B.~Sch\"{o}lkopf, T.~Brox, and P.~Gehler, ``Towards total recall in industrial anomaly detection,'' in \textit{Proc. IEEE/CVF Conf. Comput. Vis. Pattern Recognit. (CVPR)}, 2022, pp. 14298--14308.
+
+\bibitem{sohn2023anomaly}
+K.~Sohn, J.~Yoon, C.-L. Li, C.-Y. Lee, and T.~Pfister, ``Anomaly clustering: Grouping images into coherent clusters of anomaly types,'' in \textit{Proc. IEEE/CVF Winter Conf. Appl. Comput. Vis. (WACV)}, 2023, pp. 5468--5479.
+
+\bibitem{huang2025anomalyncd}
+Z.~Huang, X.~Li, H.~Liu, F.~Xue, Y.~Wang, and Y.~Zhou, ``AnomalyNCD: Towards novel anomaly class discovery in industrial scenarios,'' in \textit{Proc. IEEE/CVF Conf. Comput. Vis. Pattern Recognit. (CVPR)}, 2025, pp. 4755--4765.
+
+\bibitem{ardelean2024blind}
+A.-T. Ardelean and T.~Weyrich, ``Blind localization and clustering of anomalies in textures,'' in \textit{Proc. IEEE/CVF Conf. Comput. Vis. Pattern Recognit. Workshops (CVPRW)}, 2024, pp. 3900--3909.
+
+\bibitem{zhao2025protoanomalyncd}
+B.~Zhao, Q.~Shi, S.~Lyu, and Y.~Lu, ``ProtoAnomalyNCD: Prototype learning for multi-class novel anomaly discovery in industrial scenarios,'' 2025, arXiv:2511.12938. [Online]. Available: \url{https://arxiv.org/abs/2511.12938}
+
+\bibitem{li2026maco}
+X.~Li \textit{et al.}, ``Focus and supplement: Dual-enhanced vision transformer for multi-class anomaly classification,'' 2026, arXiv:2609.33353. [Online]. Available: \url{https://arxiv.org/abs/2609.33353}
+
+\bibitem{pape2025unsupervised}
+M.~Pape, D.~M. Gueler, F.~Wa{\ss}elewsky, and T.~Wolf, ``Unsupervised defect clustering from optical one-class anomaly detection,'' in \textit{2025 IEEE 30th Int. Conf. Emerging Technologies and Factory Automation (ETFA)}, Sep. 2025, pp. 1--4, doi: 10.1109/ETFA65518.2025.11205633.
+
+\bibitem{simeoni2025dinov3}
+O.~Sim\'{e}oni \textit{et al.}, ``DINOv3,'' \textit{Trans. Mach. Learn. Res.}, 2026.
+
+\bibitem{oquab2023dinov2}
+M.~Oquab \textit{et al.}, ``DINOv2: Learning robust visual features without supervision,'' \textit{Trans. Mach. Learn. Res.}, 2024.
+
+\bibitem{snell2017prototypical}
+J.~Snell, K.~Swersky, and R.~S. Zemel, ``Prototypical networks for few-shot learning,'' in \textit{Proc. Adv. Neural Inf. Process. Syst. (NIPS)}, vol. 30, 2017.
+
+\bibitem{chen2019closer}
+W.-Y. Chen, Y.-C. Liu, Z.~Kira, Y.-C.~F. Wang, and J.-B. Huang, ``A closer look at few-shot classification,'' in \textit{Proc. Int. Conf. Learn. Represent. (ICLR)}, 2019.
+
+\bibitem{tian2020rethinking}
+Y.~Tian, Y.~Wang, D.~Krishnan, J.~B. Tenenbaum, and P.~Isola, ``Rethinking few-shot image classification: A good embedding is all you need?'' in \textit{Proc. Eur. Conf. Comput. Vis. (ECCV)}, 2020, pp. 266--282.
+
+\bibitem{wang2019simpleshot}
+Y.~Wang, W.-L. Chao, K.~Q. Weinberger, and L.~van~der~Maaten, ``SimpleShot: Revisiting nearest-neighbor classification for few-shot learning,'' 2019, arXiv:1911.04623. [Online]. Available: \url{https://arxiv.org/abs/1911.04623}
+
+\bibitem{bergmann2019mvtec}
+P.~Bergmann, M.~Fauser, D.~Sattlegger, and C.~Steger, ``MVTec AD -- A comprehensive real-world dataset for unsupervised anomaly detection,'' in \textit{Proc. IEEE/CVF Conf. Comput. Vis. Pattern Recognit. (CVPR)}, 2019, pp. 9592--9600.
+
+\bibitem{he2016resnet}
+K.~He, X.~Zhang, S.~Ren, and J.~Sun, ``Deep residual learning for image recognition,'' in \textit{Proc. IEEE Conf. Comput. Vis. Pattern Recognit. (CVPR)}, 2016, pp. 770--778.
+
+\end{thebibliography}
+
+\section*{Author Contributions}
+
+Logan DeNezza (sole author): Conceptualization, Methodology, Software, Formal analysis, Investigation, Visualization, Writing -- Original Draft, Writing -- Review \& Editing.
+
+\section*{Timeline}
+
+\begin{center}
+\footnotesize
+\begin{tabular}{|l|l|l|}
+\hline
+\textbf{Task} & \textbf{Author Responsible} & \textbf{Deadline} \\
+\hline
+EDA            & Logan DeNezza & Nov 10th \\
+Pipeline Evaluation & Logan DeNezza & Nov 29th \\
+Work on Report & Logan DeNezza & Dec 5th \\
+Submit Report  & Logan DeNezza & Dec 6th \\
+\hline
+\end{tabular}
+\end{center}
+
+\end{document}

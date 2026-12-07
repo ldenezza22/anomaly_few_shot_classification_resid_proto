@@ -1,0 +1,21 @@
+[project]
+name = "anomaly-detec-unsupervized-clustering"
+version = "0.1.0"
+description = "Unsupervised discovery of the number of defect types in MVTec AD with a frozen DINOv3 backbone"
+requires-python = ">=3.10"
+dependencies = [
+    "huggingface-hub>=0.34",
+    "matplotlib>=3.8",
+    "numpy>=1.26",
+    "pillow>=10.0",
+    "scipy>=1.11",
+    "scikit-learn>=1.4",
+    "torch>=2.2",
+    "transformers>=4.56", # first release with DINOv3
+]
+
+[tool.basedpyright]
+venvPath = "."
+venv = ".venv"
+# argparse/plotting calls return values that are rarely used
+reportUnusedCallResult = false
